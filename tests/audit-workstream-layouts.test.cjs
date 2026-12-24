@@ -159,3 +159,208 @@ describe('#3804: audit-uat sees all three phase layouts', () => {
     assert.equal(new Set(labels).size, labels.length, 'labels must be unique across roots');
   });
 });
+
+function seedAllFourCategories(dir, phasePrefix, label) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${phasePrefix}-UAT.md`), [
+    '---',
+    'status: testing',
+    '---',
+    '',
+    '## Tests',
+    '',
+    `### 1. ${label} uat`,
+    `expected: ${label} works`,
+    'result: pending',
+    '',
+  ].join('\n'));
+  fs.writeFileSync(path.join(dir, `${phasePrefix}-VERIFICATION.md`), [
+    '---',
+    'status: gaps_found',
+    '---',
+    '',
+    `# ${label} verification`,
+    '',
+  ].join('\n'));
+  fs.writeFileSync(path.join(dir, `${phasePrefix}-CONTEXT.md`), [
+    '---',
+    `phase: ${phasePrefix}`,
+    '---',
+    '',
+    '## Open Questions',
+    '',
+    `- Should ${label} preserve ordering?`,
+    '',
+  ].join('\n'));
+  fs.writeFileSync(path.join(dir, 'deferred-items.md'), [
+    '## Deferred Items',
+    '',
+    `- ${label} deferred item`,
+    '',
+  ].join('\n'));
+}
+
+describe('#7419: audit-open reports and acknowledges cross-workstream archived phases under --ws', () => {
+  test('all four phase-scoped categories list identical archived items with and without --ws', (t) => {
+    const tmpDir = createTempProject('gsd-7419-scan-');
+    t.after(() => cleanup(tmpDir));
+
+    seedAllFourCategories(
+      path.join(tmpDir, '.planning', 'milestones', 'v1.0-phases', '01-old'),
+      '01',
+      'root-v1',
+    );
+    seedAllFourCategories(
+      path.join(tmpDir, '.planning', 'workstreams', 'bar', 'milestones', 'v2.0-phases', '03-bar'),
+      '03',
+      'bar-v2',
+    );
+    seedAllFourCategories(
+      path.join(tmpDir, '.planning', 'workstreams', 'foo', 'milestones', 'v3.0-phases', '04-foo'),
+      '04',
+      'foo-v3',
+    );
+    // Active root phase must stay scoped out when --ws foo is active.
+    seedAllFourCategories(
+      path.join(tmpDir, '.planning', 'phases', '02-root-active'),
+      '02',
+      'root-active',
+    );
+
+    const runOpen = (extraArgs) => {
+      const r = runGsdTools(['audit-open', '--json', ...extraArgs], tmpDir);
+      assert.ok(r.success, r.error);
+      return JSON.parse(r.output);
+    };
+
+    const bare = runOpen([]);
+    const wsFoo = runOpen(['--ws', 'foo']);
+    const wsBar = runOpen(['--ws', 'bar']);
+
+    const archivedOnly = (items) =>
+      items
+        .filter((it) => it.archived_milestone !== undefined)
+        .map((it) => `${it.phase}|${it.archived_milestone}|${it.file}`)
+        .sort();
+
+    for (const cat of ['uat_gaps', 'verification_gaps', 'context_questions', 'deferred_items']) {
+      const expected = archivedOnly(bare.items[cat]);
+      assert.equal(expected.length, 3, `${cat} baseline should have 3 archived items`);
+      assert.deepEqual(archivedOnly(wsFoo.items[cat]), expected, `${cat} under --ws foo must match bare`);
+      assert.deepEqual(archivedOnly(wsBar.items[cat]), expected, `${cat} under --ws bar must match bare`);
+      // Active root phase (02) must NOT leak into --ws foo.
+      assert.ok(
+        !wsFoo.items[cat].some((it) => it.phase === '02' && it.archived_milestone === undefined),
+        `${cat} active root phase must not leak under --ws foo`,
+      );
+    }
+  });
+
+  test('archived items from root and other workstreams can be acknowledged under --ws without affecting siblings', (t) => {
+    const tmpDir = createTempProject('gsd-7419-ack-');
+    t.after(() => cleanup(tmpDir));
+
+    seedAllFourCategories(
+      path.join(tmpDir, '.planning', 'milestones', 'v1.0-phases', '01-old'),
+      '01',
+      'root-v1',
+    );
+    seedAllFourCategories(
+      path.join(tmpDir, '.planning', 'workstreams', 'bar', 'milestones', 'v2.0-phases', '03-bar'),
+      '03',
+      'bar-v2',
+    );
+    seedAllFourCategories(
+      path.join(tmpDir, '.planning', 'workstreams', 'foo', 'milestones', 'v3.0-phases', '04-foo'),
+      '04',
+      'foo-v3',
+    );
+
+    const beforeRes = runGsdTools(['audit-open', '--json', '--ws', 'foo'], tmpDir);
+    assert.ok(beforeRes.success, beforeRes.error);
+    const before = JSON.parse(beforeRes.output);
+
+    // Acknowledge ONLY the root (v1.0) and bar (bar/v2.0) items across all four categories.
+    for (const cat of ['uat_gaps', 'verification_gaps', 'context_questions', 'deferred_items']) {
+      for (const item of before.items[cat]) {
+        if (item.archived_milestone === 'foo/v3.0') continue;
+        const ackArgs = [
+          'audit-open', 'acknowledge',
+          '--ws', 'foo',
+          '--category', cat,
+          '--milestone', 'v4.0',
+          '--phase', item.phase,
+          '--file', item.file,
+          '--archived-milestone', item.archived_milestone,
+        ];
+        if (cat === 'deferred_items') ackArgs.push('--text', item.text);
+        const ack = runGsdTools(ackArgs, tmpDir);
+        assert.ok(ack.success, `ack failed for ${cat} ${item.phase}/${item.archived_milestone}: ${ack.error}`);
+      }
+    }
+
+    const afterRes = runGsdTools(['audit-open', '--json', '--ws', 'foo'], tmpDir);
+    assert.ok(afterRes.success, afterRes.error);
+    const after = JSON.parse(afterRes.output);
+
+    // Only foo/v3.0 should remain open in each of the four categories.
+    for (const cat of ['uat_gaps', 'verification_gaps', 'context_questions', 'deferred_items']) {
+      assert.deepEqual(
+        after.items[cat].map((it) => `${it.phase}|${it.archived_milestone}`),
+        ['04|foo/v3.0'],
+        `${cat} should leave foo/v3.0 untouched after acknowledging root and bar`,
+      );
+    }
+  });
+
+  test('paths escaping the planning root via symlink or traversal remain refused under --ws', (t) => {
+    const tmpDir = createTempProject('gsd-7419-sec-');
+    const outsideDir = fs.mkdtempSync(path.join(path.dirname(tmpDir), 'gsd-7419-outside-'));
+    t.after(() => {
+      cleanup(tmpDir);
+      cleanup(outsideDir);
+    });
+
+    const outsideFile = path.join(outsideDir, '01-VERIFICATION.md');
+    fs.writeFileSync(outsideFile, '---\nstatus: gaps_found\n---\n# outside\n');
+    const archivePhaseDir = path.join(tmpDir, '.planning', 'milestones', 'v1.0-phases', '01-escape');
+    fs.mkdirSync(archivePhaseDir, { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, '.planning', 'workstreams', 'foo'), { recursive: true });
+    fs.symlinkSync(outsideFile, path.join(archivePhaseDir, '01-VERIFICATION.md'));
+
+    const scanRes = runGsdTools(['audit-open', '--json', '--ws', 'foo'], tmpDir);
+    assert.ok(scanRes.success, scanRes.error);
+    const scan = JSON.parse(scanRes.output);
+    assert.deepEqual(scan.items.verification_gaps, [], 'symlink outside planning root must not be reported');
+
+    const ackSymlink = runGsdTools([
+      'audit-open', 'acknowledge',
+      '--ws', 'foo',
+      '--category', 'verification_gaps',
+      '--milestone', 'v4.0',
+      '--phase', '01',
+      '--file', '01-VERIFICATION.md',
+      '--archived-milestone', 'v1.0',
+    ], tmpDir);
+    assert.equal(ackSymlink.success, false, 'acknowledge must refuse symlink escaping planning root');
+    assert.ok(
+      !String(ackSymlink.error || '').includes('no phase directory found'),
+      `expected containment refusal for symlink, got: ${ackSymlink.error}`,
+    );
+
+    const ackTraversal = runGsdTools([
+      'audit-open', 'acknowledge',
+      '--ws', 'foo',
+      '--category', 'verification_gaps',
+      '--milestone', 'v4.0',
+      '--phase', '01',
+      '--file', '../../../../outside.md',
+      '--archived-milestone', 'v1.0',
+    ], tmpDir);
+    assert.equal(ackTraversal.success, false, 'acknowledge must refuse path traversal escaping planning root');
+    assert.ok(
+      !String(ackTraversal.error || '').includes('no phase directory found'),
+      `expected containment refusal for traversal, got: ${ackTraversal.error}`,
+    );
+  });
+});

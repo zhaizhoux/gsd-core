@@ -22,7 +22,7 @@ import coreUtils = require('./core-utils.cjs');
 const { normalizeLineEndings } = coreUtils;
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import planningWorkspace = require('./planning-workspace.cjs');
-const { planningDir, quickDirFrom, debugDir, todosDir } = planningWorkspace;
+const { planningDir, planningRoot, quickDirFrom, debugDir, todosDir } = planningWorkspace;
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import frontmatter = require('./frontmatter.cjs');
 // #4378 (roll-in): scanSeeds publishes the SAME canonical seed identity the
@@ -1042,6 +1042,15 @@ function listAuditPhaseTargets(planDir: string, ctx: ProjectContext): { targets:
   return { targets, activeUnreadable };
 }
 
+/**
+ * #7419: active phase targets belong to the active scope (`planDir`), whereas
+ * archived targets are cross-workstream by design (#3804: root + every
+ * workstream) and therefore bounded by `planningRoot(ctx)`.
+ */
+function phaseTargetSafeRoot(planDir: string, ctx: ProjectContext, isArchived: boolean): string {
+  return isArchived ? planningRoot(ctx) : planDir;
+}
+
 // ─── scanUatGaps ──────────────────────────────────────────────────────────────
 
 /**
@@ -1078,7 +1087,8 @@ function scanUatGaps(planDir: string, ctx: ProjectContext): ScanOutcome<UatGapIt
 
       let safeFilePath: string;
       try {
-        safeFilePath = requireSafePath(filePath, planDir, 'UAT file', PathAcceptance.AbsoluteInsideRoot);
+        const safeRoot = phaseTargetSafeRoot(planDir, ctx, target.milestone !== undefined);
+        safeFilePath = requireSafePath(filePath, safeRoot, 'UAT file', PathAcceptance.AbsoluteInsideRoot);
       } catch {
         continue;
       }
@@ -1161,7 +1171,8 @@ function scanVerificationGaps(planDir: string, ctx: ProjectContext): ScanOutcome
 
       let safeFilePath: string;
       try {
-        safeFilePath = requireSafePath(filePath, planDir, 'VERIFICATION file', PathAcceptance.AbsoluteInsideRoot);
+        const safeRoot = phaseTargetSafeRoot(planDir, ctx, target.milestone !== undefined);
+        safeFilePath = requireSafePath(filePath, safeRoot, 'VERIFICATION file', PathAcceptance.AbsoluteInsideRoot);
       } catch {
         continue;
       }
@@ -1232,7 +1243,8 @@ function scanContextQuestions(planDir: string, ctx: ProjectContext): ScanOutcome
 
       let safeFilePath: string;
       try {
-        safeFilePath = requireSafePath(filePath, planDir, 'CONTEXT file', PathAcceptance.AbsoluteInsideRoot);
+        const safeRoot = phaseTargetSafeRoot(planDir, ctx, target.milestone !== undefined);
+        safeFilePath = requireSafePath(filePath, safeRoot, 'CONTEXT file', PathAcceptance.AbsoluteInsideRoot);
       } catch {
         continue;
       }
@@ -1328,7 +1340,8 @@ function scanDeferredItems(planDir: string, ctx: ProjectContext): ScanOutcome<De
 
     let safeFilePath: string;
     try {
-      safeFilePath = requireSafePath(filePath, planDir, 'deferred items file', PathAcceptance.AbsoluteInsideRoot);
+      const safeRoot = phaseTargetSafeRoot(planDir, ctx, target.milestone !== undefined);
+      safeFilePath = requireSafePath(filePath, safeRoot, 'deferred items file', PathAcceptance.AbsoluteInsideRoot);
     } catch {
       continue;
     }
@@ -1754,7 +1767,8 @@ function cmdAuditAcknowledge(ctx: ProjectContext, args: string[], raw: boolean):
       ioError(`no phase directory found for phase "${phase as string}"${archivedMilestone ? ` (archived-milestone "${archivedMilestone}")` : ''}`);
     }
     const filePath = path.join(targetDir as string, file as string);
-    const safeFilePath = requireSafePath(filePath, planDir, 'audit acknowledge target', PathAcceptance.AbsoluteInsideRoot);
+    const safeRoot = phaseTargetSafeRoot(planDir, ctx, Boolean(archivedMilestone));
+    const safeFilePath = requireSafePath(filePath, safeRoot, 'audit acknowledge target', PathAcceptance.AbsoluteInsideRoot);
     if (!fs.existsSync(safeFilePath)) ioError(`file not found: ${file as string}`);
 
     if (category === 'deferred_items') {

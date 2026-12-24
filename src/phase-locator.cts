@@ -388,8 +388,12 @@ function compareArchiveVersionDesc(aName: string, bName: string): number {
 const FLAT_ARCHIVE_DIR_RE = /^v\d.*-phases$/;
 
 function listArchiveVersionDirs(ctx: ProjectContext, wsOverride?: string | null): ArchiveVersionDir[] {
+  return listArchiveVersionDirsInDir(ctx, planningDir(ctx, wsOverride ?? undefined));
+}
+
+function listArchiveVersionDirsInDir(ctx: ProjectContext, scopeDir: string): ArchiveVersionDir[] {
   const cwd = ctx.projectRoot;
-  // #3804: enumerate BOTH archive shapes under the CURRENT SCOPE's milestones
+  // #3804: enumerate BOTH archive shapes under the target scope's milestones
   // tree (planningDir — GSD_WORKSTREAM/GSD_PROJECT-aware, exactly the
   // #2855 scoping findPhaseInternal and getArchivedPhaseDirs rely on):
   //   flat:               <scope>/milestones/vX.Y-phases/<phase-dir>/
@@ -407,7 +411,7 @@ function listArchiveVersionDirs(ctx: ProjectContext, wsOverride?: string | null)
   // tree (root + each workstream) rather than widening this scope — the
   // #2855 no-leak contract for findPhaseInternal/getArchivedPhaseDirs is
   // preserved untouched.
-  const milestonesDir = path.join(planningDir(ctx, wsOverride ?? undefined), 'milestones');
+  const milestonesDir = path.join(scopeDir, 'milestones');
   const out: ArchiveVersionDir[] = [];
   const seen = new Set<string>();
   const pushVersion = (version: string, archivePath: string, layout: ArchiveVersionDir['layout']): void => {
@@ -1260,16 +1264,11 @@ function listAllPhaseDirs(
   return { value, scope: SCOPE.COMPLETE };
 }
 
-function getArchivedPhaseDirs(ctx: ProjectContext, wsOverride?: string | null): ArchivedPhaseDir[] {
-  requireProjectContext(ctx, 'getArchivedPhaseDirs');
+function getArchivedPhaseDirsInDir(ctx: ProjectContext, scopeDir: string): ArchivedPhaseDir[] {
   const cwd = ctx.projectRoot;
-  // #2855: same workstream-scoped resolution as findPhaseInternal above, via
-  // the shared listArchiveVersionDirs helper. `phase.list --include-archived`
-  // (the primary non-init consumer) must not leak a different workstream's
-  // archive either.
   const results: ArchivedPhaseDir[] = [];
 
-  for (const { version, archivePath, layout } of listArchiveVersionDirs(ctx, wsOverride)) {
+  for (const { version, archivePath, layout } of listArchiveVersionDirsInDir(ctx, scopeDir)) {
     // #7253 widened the flat grammar for resolution only; this enumeration keeps the numeric versions it always listed.
     if (layout === 'flat' && !/^v[\d.]+$/.test(version)) continue;
     const dirs = readSubdirectories(archivePath, true);
@@ -1287,6 +1286,15 @@ function getArchivedPhaseDirs(ctx: ProjectContext, wsOverride?: string | null): 
   return results;
 }
 
+function getArchivedPhaseDirs(ctx: ProjectContext, wsOverride?: string | null): ArchivedPhaseDir[] {
+  requireProjectContext(ctx, 'getArchivedPhaseDirs');
+  // #2855: same workstream-scoped resolution as findPhaseInternal above, via
+  // the shared listArchiveVersionDirs helper. `phase.list --include-archived`
+  // (the primary non-init consumer) must not leak a different workstream's
+  // archive either.
+  return getArchivedPhaseDirsInDir(ctx, planningDir(ctx, wsOverride ?? undefined));
+}
+
 /**
  * #3804 — the CROSS-WORKSTREAM archive enumeration the audit surfaces need.
  * getArchivedPhaseDirs above is deliberately #2855-SCOPED (an ambient
@@ -1302,15 +1310,17 @@ function getAllArchivedPhaseDirs(ctx: ProjectContext): ArchivedPhaseDir[] {
   const cwd = ctx.projectRoot;
   const out: ArchivedPhaseDir[] = [];
   const seen = new Set<string>();
-  const collect = (labelPrefix: string, wsOverride: string | null): void => {
-    for (const archived of getArchivedPhaseDirs(ctx, wsOverride)) {
+  const collect = (labelPrefix: string, scopeDir: string): void => {
+    for (const archived of getArchivedPhaseDirsInDir(ctx, scopeDir)) {
       const rel = toPosixPath(path.relative(cwd, archived.fullPath));
       if (seen.has(rel)) continue;
       seen.add(rel);
       out.push({ ...archived, milestone: `${labelPrefix}${archived.milestone}` });
     }
   };
-  collect('', null);
+  // #7419: pass the root scope directory directly (planningDir(ctx, null) bypasses
+  // GSD_WORKSTREAM, whereas getArchivedPhaseDirs(ctx, null) retains the env fallback).
+  collect('', planningDir(ctx, null));
   const workstreamsDir = path.join(planningRoot(ctx), 'workstreams');
   try {
     const wsEntries = fs.readdirSync(workstreamsDir, { withFileTypes: true })
@@ -1319,7 +1329,7 @@ function getAllArchivedPhaseDirs(ctx: ProjectContext): ArchivedPhaseDir[] {
       .sort()
       .reverse();
     for (const ws of wsEntries) {
-      collect(`${ws}/`, ws);
+      collect(`${ws}/`, planningDir(ctx, ws));
     }
   } catch {
     /* no workstreams dir — the root pass above already ran */
